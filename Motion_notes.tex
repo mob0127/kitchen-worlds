@@ -1,0 +1,436 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[UTF8]{ctex}
+\usepackage{geometry}
+\geometry{left=2cm,right=2cm,top=2.5cm,bottom=2.5cm}
+
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage{listings}
+\usepackage{lstautogobble}
+\usepackage{upquote}
+\usepackage{hyperref}
+
+\hypersetup{
+	hidelinks,
+	breaklinks=true
+}
+
+\urlstyle{tt}
+\Urlmuskip=0mu plus 1mu
+\emergencystretch=3em
+\sloppy
+
+\DeclareUrlCommand{\filepath}{\def\UrlFont{\ttfamily\footnotesize}}
+\DeclareRobustCommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\renewcommand{\arraystretch}{1.18}
+
+\definecolor{codegreen}{rgb}{0,0.45,0}
+\definecolor{codegray}{rgb}{0.45,0.45,0.45}
+\definecolor{codepurple}{rgb}{0.50,0,0.75}
+\definecolor{backcolour}{rgb}{0.96,0.96,0.93}
+
+\lstdefinestyle{mystyle}{
+	backgroundcolor=\color{backcolour},
+	commentstyle=\color{codegreen},
+	keywordstyle=\color{magenta},
+	numberstyle=\tiny\color{codegray},
+	stringstyle=\color{codepurple},
+	basicstyle=\ttfamily\footnotesize,
+	columns=fullflexible,
+	keepspaces=true,
+	breaklines=true,
+	breakatwhitespace=false,
+	breakindent=0pt,
+	postbreak=\mbox{\textcolor{codegray}{$\hookrightarrow$}\space},
+	captionpos=b,
+	numbers=left,
+	numbersep=8pt,
+	showspaces=false,
+	showstringspaces=false,
+	showtabs=false,
+	tabsize=4,
+	autogobble=true,
+	texcl=true,
+	frame=single,
+	framerule=0pt,
+	xleftmargin=2em,
+	framexleftmargin=1.5em
+}
+
+\lstset{style=mystyle}
+
+\title{\texttt{kitchen-worlds} 运动规划笔记}
+\author{}
+\date{}
+
+\begin{document}
+	
+	\maketitle
+	
+	\begin{abstract}
+		本文档整合了对 \code{kitchen-worlds} 项目代码库的深入分析，涵盖机器人本体配置、复杂动作执行机制、以及运动原语设计的相关内容。
+	\end{abstract}
+	
+	\section{快速导读}
+	
+	\subsection{机器人是怎么被加载到仿真里的}
+	PR2 机器人的加载流程如下：首先由 \code{robot_builders.py} 调用 \code{create_pr2()} 把 \code{pr2_simplified.urdf} 加载进 PyBullet，接着 \code{set_pr2_ready()} 将主臂设为携带构型并张开夹爪、另一臂设为休息构型并闭合夹爪。之后 \code{PR2Robot} 类把它包装成带语义的对象，同时挂载头部相机。加载完成后，\code{pr2_utils.py} 中定义的 \code{PR2_GROUPS} 被用来索引关节组——例如 \code{'left_arm'} 对应 7 个关节名列表，\code{'base'} 对应 \code{[x, y, theta]}。运动规划器在 Stream 生成器里通过这些组名查询关节索引，再计算 IK 和轨迹。详见 \nameref{subsec:1.1}、\nameref{subsec:1.2}、\nameref{subsec:1.3}。
+	
+	\subsection{一个复杂动作是怎么从符号层面落到物理层面的}
+	以 PR2 拉门为例，整个流程是：PDDL 规划器输出符号序列 \code{grasp_handle} $\rightarrow$ \code{pull_handle} $\rightarrow$ \code{ungrasp_handle} $\rightarrow$ \code{pr2_agent.py} 的 \code{post_process()} 把每个符号步骤翻译成 \code{get_primitive_actions()} 里的离散动作 $\rightarrow$ \filepath{get_pull_door_handle_motion_gen()} 这个 Stream 生成器被调用，它执行 \filepath{compute_pull_door_arm_motion()}：把门关节从关闭位到打开位拆成 30 步，每一步先更新门关节角度，计算新把手位姿，再反向推出机器人基座该移动到哪（保持夹爪与把手相对位姿不变），同时做碰撞检测 $\rightarrow$ 最终返回基座轨迹 \code{bt} 和手臂轨迹 \code{at} $\rightarrow$ \code{apply_actions()} 逐帧调用 \code{MoveBaseAction}、\code{MoveArmAction} 和 \code{ChangeJointPosition} 在 PyBullet 中实际改变关节角度。详见 \nameref{subsec:2.1}、\nameref{subsec:2.2}、\nameref{subsec:2.3}。
+	
+	\subsection{抓取点是怎么选出来的}
+	抓取采样分普通物体和门把手两类。对于普通物体，\code{get_hand_grasps()} 先算 AABB，在 6 个面外侧偏移 \code{grasp_length} 生成候选接触点，再尝试预定义的夹爪欧拉角组合。每个候选由 \code{check_cfree_gripper()} 验证三条准则：张开时不能碰障碍物、闭合后必须碰到目标物体、手指不能朝上。对于门把手，\code{get_handle_grasps()} 先通过链接名中的 ``handle'' 子串自动检测把手链接，沿把手长度方向采样 4 个高度，尝试 7 个基础旋转的两两组合（49 种），同样用碰撞验证筛选。详见 \nameref{subsec:3.3}。
+	
+	\subsection{如果我想加一个 Push 动作，会遇到什么障碍}
+	代码里目前\textbf{没有完整的 Push 动作}（PDDL 动作、Stream 生成器、原始动作映射全都没有），只有一个圆柱体推动的姿态原型 \code{get_cylinder_push()}。理论上可以复用现有代码栈：定义 PDDL 动作 $\rightarrow$ 写 \code{get_push_motion_gen()} 生成基座直线轨迹 $\rightarrow$ 在 Stream Map 和 \code{get_primitive_actions()} 中注册 $\rightarrow$ 用 \code{get_hand_grasps()} 的侧面采样逻辑改接触点。真正的难点不在于轨迹生成，而在于\textbf{系统执行是开环的}：\code{apply_actions()} 默认 \code{check_collisions=False}，即使推倒了箱子也不会检测；即使开了碰撞检测，也只会检测几何重叠，不会检测``物体是否翻倒''。要让推动可靠，必须引入姿态异常检测和闭环重规划，这需要架构层面的改动。详见 \nameref{subsec:3.4}、\nameref{subsec:3.5}。
+	
+	\medskip
+	\hrule
+	\medskip
+	
+	\section{机器人本体与配置文件}
+	
+	\subsection{核心文件一览} \label{subsec:1.1}
+	
+	\begin{table}[htbp]
+		\centering
+		\caption{核心文件及其作用}
+		\label{tab:core_files}
+		\medskip
+		\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{6.2cm}X}
+			\toprule
+			\textbf{文件路径} & \textbf{作用} \\
+			\midrule
+			\filepath{pybullet_planning/models/drake/pr2_description/urdf/pr2_simplified.urdf}
+			& 几何与运动学本体（链接、关节、网格、运动极限） \\
+			\midrule
+			\filepath{pybullet_planning/pybullet_tools/pr2_utils.py}
+			& 语义关节组、工具坐标系、预设构型、抓取与相机参数 \\
+			\midrule
+			\filepath{pybullet_planning/world_builder/robots.py}
+			& \code{PR2Robot} / \code{SpotRobot} / \code{FEGripper} 类定义 \\
+			\midrule
+			\filepath{pybullet_planning/world_builder/robot_builders.py}
+			& 机器人实例化、URDF 加载、初始姿态设置、相机挂载 \\
+			\midrule
+			\filepath{pybullet_planning/pybullet_tools/pr2_never_collisions.py}
+			& 自身碰撞禁用链接对 \\
+			\midrule
+			\filepath{pybullet_planning/pybullet_tools/pr2_primitives.py}
+			& 运动原语数据类型：\code{Pose}、\code{Conf}、\code{Trajectory}、\code{Grasp}、\code{GripperCommand}、\code{Attach}、\code{Detach} \\
+			\bottomrule
+		\end{tabularx}
+	\end{table}
+	
+	\subsection{各文件包含的具体内容} \label{subsec:1.2}
+	
+	\subsubsection{URDF（\code{pr2_simplified.urdf}，82 个关节）}
+	\begin{itemize}
+		\item \textbf{链接（Links）}：\code{base_link}、\code{torso_lift_link}、\code{l_shoulder_pan_link}、\code{l_gripper_palm_link}、\code{l_gripper_tool_frame}、\code{head_pan_link}、\code{high_def_optical_frame} 等。
+		\item \textbf{关节（Joints）}：类型（旋转 / 平移 / 固定）、父子链接关系、力矩/速度/位置极限。
+		\item \textbf{基座移动}：Drake 将轮式基座简化为三个驱动关节 \code{x}、\code{y}、\code{theta}（平移 + 旋转），用于平面运动规划。
+		\item \textbf{夹爪关节}：\code{l_gripper_l_finger_joint}、\code{l_gripper_r_finger_joint} 等（取消了 mimic 传动，四个关节独立驱动）。
+		\item \textbf{视觉/碰撞网格}：\code{.obj} 格式，视觉和碰撞几何共用同一套网格。
+	\end{itemize}
+	
+	\subsubsection{\code{pr2_utils.py} — 语义配置层}
+	\begin{lstlisting}[language=Python]
+		PR2_GROUPS = {
+			'base': ['x', 'y', 'theta'],
+			'torso': ['torso_lift_joint'],
+			'base-torso': ['x', 'y', 'torso_lift_joint', 'theta'],
+			'head': ['head_pan_joint', 'head_tilt_joint'],
+			'left_arm': ['l_shoulder_pan_joint', ..., 'l_wrist_roll_joint'],   # 7 自由度
+			'right_arm': ['r_shoulder_pan_joint', ..., 'r_wrist_roll_joint'],  # 7 自由度
+			'left_gripper': ['l_gripper_l_finger_joint', ...],                 # 4 个关节
+			'right_gripper': ['r_gripper_l_finger_joint', ...],                # 4 个关节
+		}
+		
+		PR2_TOOL_FRAMES = {
+			'left': 'l_gripper_tool_frame',
+			'right': 'r_gripper_tool_frame',
+			'head': 'high_def_optical_frame',
+		}
+		
+		PR2_BASE_LINK = 'base_footprint'
+		TOOL_POSE = Pose(euler=Euler(pitch=np.pi/2))  # 工具坐标系相对于手掌的姿态
+		
+		# 预设手臂构型
+		TOP_HOLDING_LEFT_ARM  = [0.677, -0.343, 1.2, -1.467, 1.242, -1.954, 2.223]
+		SIDE_HOLDING_LEFT_ARM = [0.393, 0.333, 0.0, -1.522, 2.722, -1.219, -2.989]
+		REST_LEFT_ARM         = [2.135, 1.296, 3.75, -0.15, 10000, -0.1, 10000]
+		
+		# 抓取参数
+		GRASP_LENGTH = 0.0
+		MAX_GRASP_WIDTH = np.inf
+		SIDE_HEIGHT_OFFSET = 0.03
+		
+		# 相机参数
+		PR2_CAMERA_MATRIX = get_camera_matrix(width=640, height=480, fx=772.55, fy=772.5)
+		MAX_VISUAL_DISTANCE = 5.0
+		MAX_KINECT_DISTANCE = 2.5
+	\end{lstlisting}
+	
+	\subsubsection{\code{robots.py} — 机器人行为本体}
+	继承链：\code{Object} $\rightarrow$ \code{Robot} $\rightarrow$ \code{RobotAPI} $\rightarrow$ \code{MobileRobot} $\rightarrow$ \code{PR2Robot}
+	
+	\textbf{\code{PR2Robot} 类级属性}：
+	\begin{lstlisting}[language=Python]
+		class PR2Robot(MobileRobot):
+		arms = ['left']                    # 默认控制的手臂
+		grasp_types = ['top', 'side']      # 支持的抓取类型
+		joint_groups = ['left', 'right', 'base', 'base-torso']
+		tool_from_hand = Pose(euler=Euler(math.pi/2, 0, -math.pi/2))
+		cloned_finger_link = 7             # 克隆夹爪中用于检测抓取方向的手指链接索引
+	\end{lstlisting}
+	
+	\textbf{关键方法}：
+	\begin{itemize}
+		\item \code{get_arm_joints(arm)} $\rightarrow$ 返回 7-DOF 手臂关节索引
+		\item \code{get_gripper_joints(arm)} $\rightarrow$ 返回 4 个夹爪关节索引
+		\item \code{get_attachment_link(arm)} $\rightarrow$ 返回 \code{l_gripper_tool_frame} 链接 ID
+		\item \code{get_carry_conf(arm, grasp_type, g)} $\rightarrow$ 返回 \code{TOP_HOLDING_LEFT_ARM}
+		\item \code{get_base_joints()} $\rightarrow$ \code{base}（3-DOF）或 \code{base-torso}（4-DOF）
+	\end{itemize}
+	
+	\subsubsection{\code{robot_builders.py} — 实例化}
+	\begin{lstlisting}[language=Python]
+		def create_pr2_robot(world, base_q=(0, 0, 0), DUAL_ARM=False,
+		USE_TORSO=True, custom_limits=BASE_LIMITS, ...):
+		robot = create_pr2()                    # 将 URDF 加载到 PyBullet
+		set_pr2_ready(robot, DUAL_ARM=DUAL_ARM) # 设置手臂初始构型
+		set_group_conf(robot, 'base', base_q)   # 设置基座初始位姿
+		
+		robot = PR2Robot(robot, ...)            # 包装为 PR2Robot 对象
+		world.add_robot(robot, ...)
+		
+		camera = Camera(
+		robot,
+		camera_frame=CAMERA_FRAME,
+		camera_matrix=CAMERA_MATRIX,
+		max_depth=2.5
+		)
+		robot.cameras.append(camera)
+		return robot
+	\end{lstlisting}
+	\code{set_pr2_ready()} 将主臂设为携带构型并张开夹爪，另一臂设为休息构型并闭合夹爪。
+	
+	\subsection{在运动规划中的使用方式} \label{subsec:1.3}
+	\begin{enumerate}
+		\item \textbf{PDDLStream 符号规划器}引用谓词如 \code{(AConf ?a ?q)}、\code{(BConf ?q)} — 这些映射到 \code{Conf} 对象。
+		\item \textbf{Stream 生成器}（如 \code{get_ik_gen}）查询 \code{PR2Robot} 方法获取关节组并计算 IK / 基座运动。
+		\item \textbf{轨迹执行}使用 \code{PR2_GROUPS} 确定需要插值的关节：\code{base} $\rightarrow$ \code{MoveBaseAction}，\code{left_arm} $\rightarrow$ \code{MoveArmAction}。
+		\item \textbf{碰撞检测}使用 \code{get_disabled_collisions(pr2)} 忽略 \code{pr2_never_collisions.py} 中定义的自身碰撞对。
+	\end{enumerate}
+	
+	\subsection{目前支持的机器人}
+	\begin{table}[htbp]
+		\centering
+		\caption{支持的机器人列表}
+		\begin{tabularx}{\textwidth}{ll>{\ttfamily}lX}
+			\hline
+			\textbf{机器人} & \textbf{类名} & \textbf{文件} & \textbf{关键特征} \\
+			\hline
+			\textbf{PR2} & PR2Robot & robots.py & 移动操作机器人，7-DOF 手臂，平行夹爪，支持最完善。 \\
+			\textbf{Spot} & SpotRobot & robots.py & 四足移动基座配单臂（hand）。 \\
+			\textbf{FEG} & FEGripper & robots.py & 自由飞行的 SE(3) 夹爪，无手臂/基座分离。 \\
+			\hline
+		\end{tabularx}
+	\end{table}
+	
+	\medskip
+	\hrule
+	\medskip
+	
+	\section{复杂动作的实现机制}
+	
+	\subsection{动作层级概览} \label{subsec:2.1}
+	系统采用 \textbf{4 层动作栈}：
+	\begin{description}
+		\item[第 4 层：PDDL 符号计划] \hfill \\
+		\code{grasp_handle} $\rightarrow$ \code{pull_handle} $\rightarrow$ \code{ungrasp_handle}
+		
+		\item[第 3 层：Stream 生成器（连续值）] \hfill \\
+		\code{get_handle_grasp_gen} $\rightarrow$ 采样姿态；\code{get_ik_gen} $\rightarrow$ 手臂 IK 解。
+		
+		\item[第 2 层：原始动作（离散状态转移）] \hfill \\
+		\code{GripperAction}、\code{MoveBaseAction}、\code{MoveArmAction}、\code{ChangeJointPosition}。
+		
+		\item[第 1 层：PyBullet 物理引擎] \hfill \\
+		\code{set_joint_position}、\code{set_joint_positions}、\code{create_attachment}。
+	\end{description}
+	
+	\subsection{基座与手臂的协作：拉门动作} \label{subsec:2.2}
+	拉门是代码库中最复杂的协调运动，需要\textbf{基座移动的同时手臂保持固定抓取}。
+	
+	\subsubsection{核心函数：\code{compute_pull_door_arm_motion}}
+	\textbf{文件}：\filepath{pybullet_tools/pr2_streams.py}
+	
+	\begin{lstlisting}[language=Python]
+		for i in range(num_intervals):          # 默认 30 步
+		# 1. 插值门关节位置
+		value = (i + 1) / num_intervals * (pst2.value - pst1.value) + pst1.value
+		pst_after = Position((pst1.body, pst1.joint), value)
+		pst_after.assign()                  # 在 PyBullet 中实际移动门
+		
+		# 2. 计算门移动后的新把手位姿
+		new_pose = get_link_pose(o[0], handle_link)
+		
+		# 3. 计算维持抓取所需的夹爪位姿
+		gripper_after = multiply(
+		robot.get_grasp_pose(new_pose, g.value, body=o),
+		invert(tool_from_root)
+		)
+		
+		# 4. 以相同方式变换基座
+		world_from_base = multiply(gripper_after, gripper_from_base)
+		bq_after = pose_to_bconf(world_from_base, robot)
+		
+		# 5. 碰撞检测
+		bq_after.assign()
+		if collided(robot, obstacles):
+		break                           # 轨迹无效
+		
+		bpath.append(bq_after)              # 保存基座轨迹路点
+		apath.append(aq_after)              # 手臂轨迹（此变体中固定）
+	\end{lstlisting}
+	
+	\textbf{核心思路}：算法保持\textbf{手臂构型固定}（\code{aq_after = aq1}），只移动\textbf{基座}来跟踪把手。
+	
+	\subsubsection{变体：\code{get_pull_door_handle_with_link_motion_gen}}
+	此变体额外跟踪一个\textbf{随门关节移动的链接位姿}（如门板本身），用于在符号状态中同步更新物体的位姿。
+	
+	\subsubsection{旋钮转动变体：\code{get_turn_knob_handle_motion_gen}}
+	旋钮转动时基座固定，仅\textbf{手臂运动}：
+	\begin{lstlisting}[language=Python]
+		# 只改变最后一个手臂关节（腕部旋转）以跟随旋钮旋转
+		aconf_after = list(aq1.values)
+		aconf_after[-1] -= change    # 偏移量为关节旋转量
+		aq_after = Conf(aq1.body, aq1.joints, aconf_after)
+	\end{lstlisting}
+	
+	\subsection{轨迹的生成与执行} \label{subsec:2.3}
+	\begin{enumerate}
+		\item \textbf{Stream 生成器}生成 \code{Trajectory} 对象。
+		\item \textbf{\code{post_process()}} 将 PDDL 计划步骤转换为原始动作，如 \code{Simultaneous(commands=[bt, at, dt])}。
+		\item \textbf{\code{apply_actions()}} 逐帧调用 PyBullet 接口设置关节位置。
+		\item \textbf{\code{LINK_POSE_TO_JOINT_POSITION}}：全局字典，用于执行时同步动画门关节与基座运动。
+	\end{enumerate}
+	
+	\medskip
+	\hrule
+	\medskip
+	
+	\section{现有动作与新增动作}
+	
+	\subsection{现有原始动作}
+	\begin{table}[htbp]
+		\centering
+		\caption{现有原始动作一览}
+		\begin{tabularx}{\textwidth}{lX}
+			\hline
+			\textbf{动作类} & \textbf{功能} \\
+			\hline
+			\code{MoveArmAction} & 将手臂关节位置设为某个 \code{Conf} \\
+			\code{MoveBaseAction} & 将基座关节位置设为某个 \code{Conf} \\
+			\code{GripperAction} & 张开/闭合夹爪到指定位置或开合度 \\
+			\code{AttachObjectAction} & 在夹爪和物体之间创建附着约束 \\
+			\code{ChangeJointPosition} & 设置关节物体的关节位置 \\
+			\hline
+		\end{tabularx}
+	\end{table}
+	
+	\subsection{现有 PDDL 动作}
+	主要动作包括 \code{move_base}、\code{pick}、\code{place}、\code{grasp_handle}、\code{pull_handle} 等。
+	推导谓词包含 \code{OpenedJoint ?o} 和 \code{Holding ?a ?o}。
+	
+	\subsection{抓取点的选取方式} \label{subsec:3.3}
+	
+	\subsubsection{普通物体（如牛奶瓶）}
+	\begin{enumerate}
+		\item 计算物体的 AABB（轴对齐包围盒）。
+		\item 在 6 个面外侧生成候选接触点，沿面法线方向偏移 \code{grasp_length}。
+		\item 用 \code{check_cfree_gripper} 验证：张开夹爪不碰障碍物、闭合后必须碰到目标物体、手指不能朝上。
+	\end{enumerate}
+	
+	\subsubsection{门把手}
+	自动检测含 ``handle'' 的链接名，沿把手最长维度采样 4 个高度，尝试 49 种朝向组合并用碰撞验证筛选。
+	
+	\subsection{新增动作：Push 的实现路径} \label{subsec:3.4}
+	
+	\subsubsection{现有基础}
+	代码中仅有一个圆柱体推动原型 \code{get_cylinder_push()}，定义了侧面接触点，但没有 PDDL 动作和相应的 Stream 生成器。
+	
+	\subsubsection{实现步骤}
+	\begin{description}
+		\item[步骤 1：定义 PDDL 动作] \hfill
+		\begin{lstlisting}[language=Lisp]
+			(:action push
+			:parameters (?a ?o ?p1 ?p2 ?g ?q1 ?q2 ?t)
+			:precondition (and
+			(Arm ?a)
+			(Movable ?o)
+			(Grasp ?o ?g)
+			...
+			)
+			:effect (and
+			(AtPose ?o ?p2)
+			(AtBConf ?q2)
+			...
+			)
+			)
+		\end{lstlisting}
+		
+		\item[步骤 2：实现 Stream 生成器] 计算侧面接触姿态，规划基座沿推动方向的直线轨迹并进行碰撞检测。
+		
+		\item[步骤 3 \& 4] 在 \code{pr2_agent.py} 和 \code{actions.py} 中注册推动映射。
+	\end{description}
+	
+	\subsection{关键限制：无法检测物体姿态异常} \label{subsec:3.5}
+	这是实现可靠推动的最大障碍。当前 \code{apply_actions()} 是\textbf{开环执行}：
+	\begin{itemize}
+		\item 推箱子时箱子\textbf{翻倒}了，\code{collided()} 只检测几何重叠，无法判定姿态异常。
+		\item 执行过程中\textbf{没有视觉观测}或反馈回路。
+	\end{itemize}
+	
+	要让推动变得鲁棒，需要增加步进后姿态验证（例如检查物体局部 $z$ 轴是否仍与世界 $z$ 轴对齐：$R_{2,2} > \text{threshold}$）、物体轨迹跟踪以及引入闭环重规划架构。
+	
+	\subsection{总结：Push 动作的可行性}
+	将推动动作加入符号规划器并生成推动轨迹是\textbf{中等工作量}（可复用现有代码）。但要让推动在物理层面上\textbf{稳定可靠}是\textbf{困难的}，因为系统当前缺乏闭环反馈机制。
+	
+	\medskip
+	\hrule
+	\medskip
+	
+	\section*{附录：关键函数速查表}
+	
+	\begin{table}[htbp]
+		\centering
+		\small
+		\caption{关键函数映射一览}
+		\begin{tabularx}{\textwidth}{
+				>{\raggedright\arraybackslash}p{0.25\textwidth}
+				>{\raggedright\arraybackslash}p{0.35\textwidth}
+				X
+			}
+			\hline
+			\textbf{用途} & \textbf{函数} & \textbf{文件} \\
+			\hline
+			构建 PR2 机器人 & \filepath{create_pr2_robot()} & \filepath{world_builder/robot_builders.py} \\
+			设置初始姿态 & \filepath{set_pr2_ready()} & \filepath{world_builder/robot_builders.py} \\
+			生成物体抓取 & \filepath{get_hand_grasps()} & \filepath{pybullet_tools/bullet_utils.py} \\
+			规划拉门运动 & \filepath{compute_pull_door_arm_motion()} & \filepath{pybullet_tools/pr2_streams.py} \\
+			执行动作序列 & \filepath{apply_actions()} & \filepath{world_builder/actions.py} \\
+			\hline
+		\end{tabularx}
+	\end{table}
+	
+\end{document}

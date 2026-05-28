@@ -13,7 +13,14 @@ default_config_name, default_config_path, simulate = 'kitchen_full_pr2.yaml', No
 # default_config_name, default_config_path, simulate = None, join(root, 'config_pigi.yaml'), False
 
 config = get_config_from_argparse(default_config_name, default_config_path)
-config.sim.simulate = simulate
+# 检查并设置 simulate 属性
+if hasattr(config, 'sim'):
+    config.sim.simulate = simulate
+else:
+    # 直接设置顶层属性
+    config.simulate = simulate
+    # 或者根据需要创建 sim 子对象
+    config.sim = type('SimConfig', (), {'simulate': simulate})()
 
 #####################################
 

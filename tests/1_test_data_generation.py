@@ -7,11 +7,12 @@ def test_parse_lisdf():
 
 
 def test_world_builder():
-  assert os.system("python examples/test_world_builder.py -c kitchen_full_feg.yaml") == 0
+  assert os.system("python examples/test_world_builder.py -n kitchen_full_feg.yaml") == 0
 
 
 def test_data_generation():
-    assert os.system("python examples/test_data_generation.py --config_name kitchen_full_pr2.yaml --skip_prompt") == 0
+    # assert os.system("python examples/test_data_generation.py --config_name kitchen_full_pr2.yaml --skip_prompt") == 0
+    assert os.system("python examples/test_data_generation.py -n kitchen_full_pr2.yaml") == 0
 
 
 def test_data_generation_pigi():
