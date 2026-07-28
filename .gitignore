@@ -21,8 +21,10 @@ experiments/
 gym_images/
 
 */visualizations/
-*/statistics/
 */temp/
+*/statistics/
+# Local backups
+archive_backup/
 */.ipynb_checkpoints/
 */txt_file.txt
 */collisions.pkl
