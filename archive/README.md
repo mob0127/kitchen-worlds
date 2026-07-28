@@ -6,6 +6,11 @@
 ## 目录结构
 
 - `_deprecated/`: 已弃用的 DOVSG 观测输出（保留但不活跃）
+- `motion_notes/`: motion 相关记录（Motion_notes）
+- `tamp/`: TAMP 相关记录（TAMP_notes2）
+- `manipulation/`: 旋钮操作相关记录（knob_turn_stream）
+- `dovsg_observation/`: DOVSG 观测图像（observation.png）
+- `demo/`: demo 输出 HTML/CSS
 
 ## 命名规则
 
